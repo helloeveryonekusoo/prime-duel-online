@@ -97,6 +97,11 @@ function title() {
       <button type="button" class="btn" data-open-rules>ルール</button>
     </div>
     <p id="lobby-error" class="error" hidden></p>
+    <div class="ai-entry">
+      <p class="eyebrow">SOLO · VS AI</p>
+      <p class="sub">ひとりで遊ぶなら、自己対戦で鍛えた最強AIと対戦できます。<br>相手の手札をのぞかない公平なAIで、ブラウザの中だけで考えます(登録・通信不要)。</p>
+      <div class="footer-actions"><a class="btn gold" href="./vs-ai.html">AIと対戦する</a></div>
+    </div>
   </div></section>`;
 
   document.querySelector("#create").addEventListener("click", () => connectToRoom("create"));
@@ -514,7 +519,7 @@ function rulesModal() {
       <div><b>パス</b><p>いつでもパスできます。次の自分のターンは通常ドローを行わず、代わりに山札上の2枚から1枚を選んで引きます。</p></div>
       <div><b>手札上限</b><p>手札は13枚までです。14枚以上になった場合、13枚になるよう超過分を選んで墓地へ送ります。</p></div>
       <div><b>観戦</b><p>観戦者は両プレイヤーの手札を見られますが、ゲーム操作はできません。</p></div>
-      <div><b>勝利</b><p>相手のライフカードをすべて手札へ移動させると勝利です。</p></div>
+      <div><b>勝利</b><p>相手のライフカードをすべて手札へ移動させると勝利です。両者とも山札が0枚で、どちらも素数攻撃を作れなくなったときは、残りライフが多い方の勝ち(同数なら引き分け)です。</p></div>
     </div>
     <button type="button" class="btn primary rules-bottom-back" data-close-modal>戻る</button>
   </div></div>`;
@@ -893,7 +898,15 @@ function passDrawModal() {
 
 function gameOver() {
   clearSave();
-  const winner = game.players[game.winner];
+  const drawn = game.winner == null;
+  const winner = drawn ? null : game.players[game.winner];
+  const byLife = game.players.every((p) => p.lifeZone.length > 0);
+  const lifeText = `残りライフ ${game.players[0].lifeZone.length} 対 ${game.players[1].lifeZone.length}`;
+  const resultSub = drawn
+    ? `両者とも攻撃できなくなりました。${lifeText}で引き分けです。`
+    : byLife
+      ? `両者とも攻撃できなくなりました。${lifeText}で${esc(winner.name)}の勝ちです。`
+      : "相手のライフゾーンをすべて攻略しました。";
   const overflowIndex = nextOverflowPlayerIndex();
   const ready = game.rematchReady || [false, false];
   const myReady = myIndex !== null && ready[myIndex];
@@ -910,8 +923,8 @@ function gameOver() {
         ? "相手が再戦を希望しています。"
         : "両プレイヤーが再戦を選ぶと、同じルームで続けられます。";
   modalRoot.innerHTML = `<div class="modal-backdrop"><div class="modal">
-    <p class="eyebrow">GAME OVER</p><h1>${esc(winner.name)}<br>WIN</h1>
-    <p class="sub">相手のライフゾーンをすべて攻略しました。</p>
+    <p class="eyebrow">GAME OVER</p><h1>${drawn ? "DRAW" : `${esc(winner.name)}<br>WIN`}</h1>
+    <p class="sub">${resultSub}</p>
     <p class="hint rematch-status">${rematchStatus}</p>
     <div class="footer-actions">
       ${myRole === "spectator" || overflowIndex >= 0 ? "" : `<button type="button" class="btn primary" id="rematch" ${myReady ? "disabled" : ""}>${myReady ? "再戦準備完了" : "同じ相手と再戦"}</button>`}
