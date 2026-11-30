@@ -10,11 +10,14 @@
 //  - カンニングはしない: 人間の手札・山札の並びは決定化で毎回作り直す。
 //
 // カードは整数コード(数字*4 + 種別 A0 B1 C2 L3)で扱い、高速にシミュレーションする。
+import { NET } from "./ai-net.js";
+
 
 export const PARAMS = {
   w_dmg: 0.465, w_kill: 7.457, w_force: 1.735, w_draw: 1.023, pthr: 0.822, w_pd: 0.637,
   w_lead: -0.386, h_atk: 0.17, h_def: 0.318, h_n: 0.053, h_a: 1.145, h_can: -0.345,
   k_atk: 0.254, k_def: 0.75, wl: 0.548, wl2: -1.382, we: -4.104,
+  we_n: 0, h_hi: 0, h_c: 0, h_over: 0, p_deck: 0,
 };
 
 const HAND_LIMIT = 13;
@@ -355,10 +358,21 @@ export class StrategyAI {
   }
 
   // 手札の価値。key は昇順ソート済みのカードコード配列
-  V(key, deckLeft) {
+  V(key, deckLeft, extLeft = 0) {
     const p = this.p;
     const n = key.length;
     let v = p.h_n * n;
+    if (p.h_hi) {
+      let nh = 0;
+      for (const x of key) if (num(x) >= 7) nh++;
+      v += p.h_hi * nh;
+    }
+    if (p.h_over && n > 10) v += p.h_over * (n - 10);
+    if (extLeft && p.h_c) {
+      let nc = 0;
+      for (const x of key) if (typ(x) === 2) nc++;
+      v += p.h_c * nc;
+    }
     if (deckLeft && p.h_a) {
       let na = 0;
       for (const x of key) if (typ(x) === 0) na++;
@@ -397,7 +411,7 @@ export class StrategyAI {
     return out;
   }
 
-  attackEval(g, me, atk, samples, exts) {
+  attackEval(g, me, atk, samples, exts, parts = false) {
     const { v, c: cc } = atk;
     const life = g.players[1 - me].life.length;
     const p = this.p;
@@ -424,10 +438,12 @@ export class StrategyAI {
       else { dmgSum += hd; killSum += hk; forceSum += nc; }
     }
     const k = samples.length;
-    return p.w_dmg * Math.min(dmgSum / k, life) + p.w_kill * (killSum / k) + p.w_force * (forceSum / k);
+    const val = p.w_dmg * Math.min(dmgSum / k, life) + p.w_kill * (killSum / k) + p.w_force * (forceSum / k);
+    return parts ? [val, Math.min(dmgSum / k, life), killSum / k, forceSum / k] : val;
   }
 
-  rankedAttacks(env) {
+  // info に配列を渡すと、各候補の中身(補正ネットの特徴量の材料)も積む
+  rankedAttacks(env, info = null) {
     const g = env.g;
     const me = env.pending.player;
     const pl = g.players[me];
@@ -436,20 +452,24 @@ export class StrategyAI {
     const samples = this.oppHandSamples(g, 1 - me);
     const exts = g.ext.length ? remainingExternal(g) : [];
     const key = pl.hand.slice().sort((a, b) => a - b);
-    const vNow = this.V(key, deckLeft);
+    const extLeft = g.ext.length;
+    const vNow = this.V(key, deckLeft, extLeft);
     const out = [];
     for (const atk of attacksFromHand(pl.hand)) {
       const rest = removeCodes(key, atk.cards);
-      const loss = vNow - this.V(rest, Math.max(0, deckLeft - atk.a));
-      const score = this.attackEval(g, me, atk, samples, exts) - p.k_atk * loss
+      const loss = vNow - this.V(rest, Math.max(0, deckLeft - atk.a), extLeft);
+      const ev = this.attackEval(g, me, atk, samples, exts, info !== null);
+      const score = (info !== null ? ev[0] : ev) - p.k_atk * loss
         + p.w_draw * Math.min(atk.a, deckLeft);
       out.push({ s: score, v: atk.v, act: { cards: atk.cards } });
+      if (info) info.push({ act: { cards: atk.cards }, score, atk, dmg: ev[1], kill: ev[2], force: ev[3], rest });
     }
-    let ps = p.pthr + (deckLeft >= 2 ? p.w_pd : 0);
+    let ps = p.pthr + (deckLeft >= 2 ? p.w_pd : 0) + p.p_deck * deckLeft / 10;
     if (deckLeft === 0 && !g.players[1 - me].deck.length) {
       ps += p.w_lead * (pl.life.length - g.players[1 - me].life.length);
     }
     out.push({ s: ps, v: -1, act: { pass: true } });
+    if (info) info.push({ act: { pass: true }, score: ps, atk: null, dmg: 0, kill: 0, force: 0, rest: key });
     out.sort((a, b) => (b.s - a.s) || (b.v - a.v));
     return out;
   }
@@ -460,7 +480,7 @@ export class StrategyAI {
     return p.wl * dmg + p.wl2 * (1 / (life - dmg) - 1 / life);
   }
 
-  rankedDefenses(env) {
+  rankedDefenses(env, info = null) {
     const g = env.g;
     const me = env.pending.player;
     const pl = g.players[me];
@@ -468,25 +488,32 @@ export class StrategyAI {
     const life = pl.life.length;
     const deckLeft = pl.deck.length;
     const key = pl.hand.slice().sort((a, b) => a - b);
-    const vNow = this.V(key, deckLeft);
+    const extLeft = g.ext.length;
+    const vNow = this.V(key, deckLeft, extLeft);
     const kd = this.p.k_def;
     const resultCost = (used, dmg) => {
       const rest = removeCodes(key, used).concat(pl.life.slice(0, dmg)).sort((a, b) => a - b);
-      return this.lifeCost(life, dmg) + kd * (vNow - this.V(rest, deckLeft));
+      return this.lifeCost(life, dmg) + kd * (vNow - this.V(rest, deckLeft, extLeft));
     };
     const opts = [];
     if (g.ext.length) {
       const exts = remainingExternal(g);
       let c = 0;
-      for (const e of exts) c += resultCost([], Math.max(0, atk.value - Math.max(0, e - 2 * atk.c)));
-      opts.push({ cost: c / exts.length + this.p.we, dv: 0, act: { ext: true } });
+      const dmgs = exts.map((e) => Math.max(0, atk.value - Math.max(0, e - 2 * atk.c)));
+      for (const d of dmgs) c += resultCost([], d);
+      opts.push({ cost: c / exts.length + this.p.we + this.p.we_n * extLeft, dv: 0, act: { ext: true } });
+      if (info) info.push({ act: { ext: true }, score: -opts[opts.length - 1].cost, used: [], dmgs });
     }
-    if (!g.ext.length && !pl.hand.length) opts.push({ cost: resultCost([], atk.value), dv: 0, act: { cards: [] } });
+    if (!g.ext.length && !pl.hand.length) {
+      opts.push({ cost: resultCost([], atk.value), dv: 0, act: { cards: [] } });
+      if (info) info.push({ act: { cards: [] }, score: -opts[opts.length - 1].cost, used: [], dmgs: [atk.value] });
+    }
     const h = pl.hand;
     const addHand = (cards) => {
       let dv = 0;
       for (const x of cards) dv += num(x);
       opts.push({ cost: resultCost(cards, Math.max(0, atk.value - dv)), dv, act: { cards } });
+      if (info) info.push({ act: { cards }, score: -opts[opts.length - 1].cost, used: cards, dmgs: [Math.max(0, atk.value - dv)] });
     };
     for (let i = 0; i < h.length; i++) addHand([h[i]]);
     for (let i = 0; i < h.length; i++) for (let j = i + 1; j < h.length; j++) addHand([h[i], h[j]]);
@@ -498,7 +525,7 @@ export class StrategyAI {
     const pl = env.g.players[env.pending.player];
     const key = pl.hand.slice().sort((a, b) => a - b);
     const out = pl.hand.map((c) => ({
-      s: this.V(removeCodes(key, [c]), pl.deck.length) - 0.001 * num(c), k: c, act: { card: c },
+      s: this.V(removeCodes(key, [c]), pl.deck.length, env.g.ext.length) - 0.001 * num(c), k: c, act: { card: c },
     }));
     out.sort((a, b) => (b.s - a.s) || (b.k - a.k));
     return out;
@@ -509,7 +536,7 @@ export class StrategyAI {
     const top = pl.deck.slice(0, 2);
     if (top.length < 2) return 0;
     const key = pl.hand.slice().sort((a, b) => a - b);
-    const val = (c) => this.V(key.concat([c]).sort((a, b) => a - b), pl.deck.length - 1) + 0.001 * num(c);
+    const val = (c) => this.V(key.concat([c]).sort((a, b) => a - b), pl.deck.length - 1, env.g.ext.length) + 0.001 * num(c);
     return val(top[0]) >= val(top[1]) ? 0 : 1;
   }
 
@@ -530,18 +557,155 @@ export class StrategyAI {
 }
 
 // ------------------------------------------------------------------ //
+// 補正ネット付きの戦略AI(ai/netpolicy.py の移植)。最終点数 = base + g(特徴量)
+// ------------------------------------------------------------------ //
+const BASE_CLIP = 50;
+const NET_KEEP = 16; // 補正ネットをかける候補手の数(ai/netpolicy.py の KEEP と同じ)
+
+function vparts(key, deckLeft, extLeft) {
+  const n = key.length;
+  let na = 0, nhi = 0, nc = 0;
+  for (const x of key) {
+    const t = typ(x);
+    if (t === 0) na++;
+    if (t === 2) nc++;
+    if (num(x) >= 7) nhi++;
+  }
+  if (!deckLeft) na = 0;
+  if (!extLeft) nc = 0;
+  const top2 = n >= 2 ? num(key[n - 1]) + num(key[n - 2]) : (n ? num(key[n - 1]) : 0);
+  const best = bestAttackOf(key);
+  return [n / 13, na, top2 / 20, best / 20, best ? 1 : 0, nhi / 3, nc, Math.max(0, n - 10) / 3];
+}
+
+function netState(g, me) {
+  const pl = g.players[me], op = g.players[1 - me];
+  return [pl.deck.length / 30, op.deck.length / 30, pl.life.length / 13, op.life.length / 13,
+    g.ext.length / 9, pl.hand.length / 13, op.hand.length / 13, Math.min(g.turn, 40) / 40];
+}
+
+const clip5 = (x) => Math.max(-10, Math.min(10, x)) / 5;
+const sortCodes = (a) => a.slice().sort((x, y) => x - y);
+
+function attackFeatures(g, me, info) {
+  const pl = g.players[me];
+  const deckLeft = pl.deck.length, extLeft = g.ext.length;
+  const st = netState(g, me);
+  const before = vparts(sortCodes(pl.hand), deckLeft, extLeft);
+  return info.map((it) => {
+    let move, after;
+    if (!it.atk) {
+      move = [1, clip5(it.score), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      after = before;
+    } else {
+      const { v, c, a, cards } = it.atk;
+      let nb = 0, nl = 0;
+      for (const x of cards) { if (typ(x) === 1) nb++; if (typ(x) === 3) nl++; }
+      move = [0, clip5(it.score), v / 20, cards.length / 3, a, nb, c, nl,
+        it.dmg / 13, it.kill, it.force / 2, Math.min(a, deckLeft)];
+      after = vparts(it.rest, Math.max(0, deckLeft - a), extLeft);
+    }
+    const delta = before.map((b, i) => b - after[i]);
+    return st.concat(move, delta, [after[3], after[2], after[4]]);
+  });
+}
+
+function defenseFeatures(g, me, info) {
+  const pl = g.players[me];
+  const atk = g.atk;
+  const deckLeft = pl.deck.length, extLeft = g.ext.length;
+  const life = pl.life.length;
+  const key = sortCodes(pl.hand);
+  const st = netState(g, me).concat([atk.value / 20, atk.c]);
+  const before = vparts(key, deckLeft, extLeft);
+  return info.map((it) => {
+    const rest0 = removeCodes(key, it.used);
+    const after = [0, 0, 0, 0, 0, 0, 0, 0];
+    let dsum = 0, kills = 0;
+    for (const d of it.dmgs) {
+      const vp = vparts(sortCodes(rest0.concat(pl.life.slice(0, d))), deckLeft, extLeft);
+      for (let i = 0; i < 8; i++) after[i] += vp[i];
+      dsum += d;
+      if (d >= life) kills++;
+    }
+    const k = it.dmgs.length;
+    for (let i = 0; i < 8; i++) after[i] /= k;
+    const dm = dsum / k;
+    let dv = 0;
+    for (const x of it.used) dv += num(x);
+    const move = [it.act.ext ? 1 : 0, it.used.length / 2, dv / 20, dm / 13, Math.max(0, life - dm) / 13,
+      kills / k, clip5(it.score)];
+    const delta = before.map((b, i) => b - after[i]);
+    return st.concat(move, delta, [after[3], after[2], after[4]]);
+  });
+}
+
+function mlp(net, x) {
+  const H = net.b1.length, F = x.length;
+  const xs = new Array(F);
+  for (let i = 0; i < F; i++) xs[i] = (x[i] - net.mu[i]) / net.sd[i];
+  const h1 = new Array(H);
+  for (let j = 0; j < H; j++) {
+    let z = net.b1[j];
+    for (let i = 0; i < F; i++) z += xs[i] * net.W1[i][j];
+    h1[j] = z > 0 ? z : 0;
+  }
+  let out = net.b3[0];
+  for (let j = 0; j < H; j++) {
+    let z = net.b2[j];
+    for (let i = 0; i < H; i++) z += h1[i] * net.W2[i][j];
+    if (z > 0) out += z * net.w3[j];
+  }
+  return out;
+}
+
+export class NetStrategyAI extends StrategyAI {
+  constructor(opts = {}) {
+    super(opts);
+    this.nets = opts.nets || NET;
+  }
+
+  ranked(env) {
+    const d = env.pending.decision;
+    if (d !== D_ATTACK && d !== D_DEFENSE) return super.ranked(env);
+    let info = [];
+    if (d === D_ATTACK) this.rankedAttacks(env, info);
+    else this.rankedDefenses(env, info);
+    // 補正をかけるのは base 上位 NET_KEEP 手だけ(学習データと同じ範囲・計算も軽い)。残りはその後ろに base 順
+    let rest = [];
+    if (info.length > NET_KEEP) {
+      const order = info.map((_, i) => i).sort((a, b) => (info[b].score - info[a].score) || (a - b));
+      rest = order.slice(NET_KEEP).map((i) => info[i].act);
+      info = order.slice(0, NET_KEEP).sort((a, b) => a - b).map((i) => info[i]);
+    }
+    const X = d === D_ATTACK ? attackFeatures(env.g, env.pending.player, info)
+      : defenseFeatures(env.g, env.pending.player, info);
+    const net = this.nets[d === D_ATTACK ? "attack" : "defense"];
+    const out = info.map((it, i) => ({
+      s: Math.max(-BASE_CLIP, Math.min(BASE_CLIP, it.score)) + mlp(net, X[i]), i, act: it.act,
+    }));
+    out.sort((a, b) => (b.s - a.s) || (a.i - b.i));
+    const lo = out[out.length - 1].s - 1;
+    for (const act of rest) out.push({ s: lo, act });
+    return out;
+  }
+}
+
+// ------------------------------------------------------------------ //
 // 先読みAI(ai/search.py の移植)
 // ------------------------------------------------------------------ //
 export class SearchAI {
-  constructor({ nWorlds = 64, topK = 6, horizon = 60, timeLimit = null, z = 1.0, seed = null } = {}) {
+  constructor({ nWorlds = 64, topK = 6, horizon = 60, timeLimit = null, z = 1.0, seed = null, net = true } = {}) {
     this.nWorlds = nWorlds;
     this.topK = topK;
     this.horizon = horizon;
     this.timeLimit = timeLimit; // 秒
     this.z = z;
     this.rng = makeRng(seed);
-    this.policy = new StrategyAI({ nSamples: 4, rng: this.rng });      // 試し打ち用(速さ優先)
-    this.rootPolicy = new StrategyAI({ nSamples: 16, rng: this.rng }); // 第一感(精度優先)
+    // net=true なら、先読みの判断をまねて学習した補正ネット付きの戦略AIを使う
+    const Policy = net ? NetStrategyAI : StrategyAI;
+    this.policy = new Policy({ nSamples: 4, rng: this.rng });      // 試し打ち用(速さ優先)
+    this.rootPolicy = new Policy({ nSamples: 16, rng: this.rng }); // 第一感(精度優先)
   }
 
   stallValue(env, me) {
